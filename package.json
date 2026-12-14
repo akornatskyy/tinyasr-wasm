@@ -1,0 +1,64 @@
+{
+  "name": "tinyasr-wasm",
+  "version": "0.1.0",
+  "description": "Tiny speech recognition and language identification for Node.js and browsers.",
+  "author": "Andriy Kornatskyy",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf tsconfig.tsbuildinfo dist *.tgz",
+    "lint": "oxlint",
+    "prepare": "tsc"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "sideEffects": false,
+  "homepage": "https://github.com/akornatskyy/tinyasr-wasm",
+  "bugs": {
+    "url": "https://github.com/akornatskyy/tinyasr-wasm/issues"
+  },
+  "repository": {
+    "url": "git+https://github.com/akornatskyy/tinyasr-wasm.git"
+  },
+  "keywords": [
+    "asr",
+    "speech",
+    "speech-recognition",
+    "transcription",
+    "wasm",
+    "language-identification"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist",
+    "!*.tsbuildinfo"
+  ],
+  "exports": {
+    "types": "./dist/index.d.ts",
+    "default": "./dist/index.js"
+  },
+  "bin": {
+    "tinyasr-wasm": "dist/cli.js"
+  },
+  "imports": {
+    "#platform": {
+      "types": "./src/platform.node.ts",
+      "browser": "./dist/platform.browser.js",
+      "default": "./dist/platform.node.js"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "oxlint": "^1.100.0",
+    "typescript": "^7.1.2"
+  },
+  "prettier": {
+    "singleQuote": true,
+    "trailingComma": "all",
+    "bracketSpacing": false,
+    "printWidth": 80
+  }
+}
