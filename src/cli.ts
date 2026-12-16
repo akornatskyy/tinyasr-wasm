@@ -3,10 +3,15 @@
 //        tinyasr-wasm download [-l lang]... (default: all languages)
 //        tinyasr-wasm transcribe [-l lang] [-t txt|srt] <audio>
 // audio: 16 kHz mono .wav (not resampled)
-import fs from 'node:fs';
+import {promises as fs} from 'node:fs';
 import {parseArgs} from 'node:util';
 import {languages, preload} from './assets.ts';
-import {decodeAudio, detectLanguage, transcribe, type Word} from './index.ts';
+import {
+  decodeAudioStream,
+  detectLanguage,
+  transcribe,
+  type Word,
+} from './index.ts';
 
 const usage =
   `usage:
@@ -67,27 +72,44 @@ const txtWriter = () => ({
   done: () => process.stdout.write('\n'),
 });
 
-type Pcm = Parameters<typeof detectLanguage>[0];
+async function withAudioStream<T>(
+  file: string,
+  fn: (chunks: ReturnType<typeof decodeAudioStream>) => Promise<T>,
+) {
+  const fh = await fs.open(file);
+  try {
+    return await fn(
+      decodeAudioStream(async (into, pos) => {
+        const {bytesRead} = await fh.read(into, 0, into.length, pos);
+        return bytesRead;
+      }),
+    );
+  } finally {
+    await fh.close();
+  }
+}
 
-const detectLanguageCmd = async (pcm: Pcm) => {
-  const {top} = await detectLanguage(pcm);
+async function detectLanguageCmd(file: string) {
+  const {top} = await withAudioStream(file, detectLanguage);
   console.log(JSON.stringify({language: top[0].l, probability: top[0].q}));
-};
+}
 
-const transcribeCmd = async (
-  pcm: Pcm,
+async function transcribeCmd(
+  file: string,
   language: string,
   fmt: 'txt' | 'srt',
-) => {
+) {
   const w = fmt === 'srt' ? srtWriter() : txtWriter();
-  await transcribe(pcm, language, {
-    onLanguage: ({lang}) => console.error('language:', lang),
-    onWord: w.word,
-  });
+  await withAudioStream(file, (chunks) =>
+    transcribe(chunks, language, {
+      onLanguage: ({lang}) => console.error('language:', lang),
+      onWord: w.word,
+    }),
+  );
   w.done();
-};
+}
 
-const main = async () => {
+async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const {values, positionals} = parseArgs({
     args: rest,
@@ -113,13 +135,12 @@ const main = async () => {
     process.exit(1);
   }
 
-  const pcm = decodeAudio(fs.readFileSync(file));
   if (cmd === 'detect-language') {
-    await detectLanguageCmd(pcm);
+    await detectLanguageCmd(file);
   } else {
-    await transcribeCmd(pcm, values.language?.at(-1) ?? 'auto', fmt);
+    await transcribeCmd(file, values.language?.at(-1) ?? 'auto', fmt);
   }
-};
+}
 
 main().catch((e) => {
   console.error(e instanceof Error ? e.message : e);

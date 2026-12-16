@@ -11,6 +11,7 @@ tiny WebAssembly speech recognizer with language identification.
 - Works in Node.js (>=24) and browsers
 - Automatic language detection or explicit language
 - Streaming token callbacks
+- Streams large WAV files in chunks instead of loading them into memory
 - Cancellation via `AbortSignal`
 - Assets are downloaded on first use (pinned commit, SHA-256 verified) and cached
 
@@ -48,6 +49,36 @@ await transcribe(pcm, 'auto', {
 });
 ```
 
+### Large files (streaming)
+
+`detectLanguage` and `transcribe` also accept an `AsyncIterable<Float32Array>`.
+`decodeAudioStream` produces one from a WAV, reading through
+`read(into, offset)`, which fills `into` and returns the bytes read. Memory
+stays flat regardless of file size:
+
+```ts
+import {promises as fs} from 'node:fs';
+import {decodeAudioStream, transcribe} from 'tinyasr-wasm';
+
+const fh = await fs.open('audio.wav');
+try {
+  const chunks = decodeAudioStream(async (into, pos) => {
+    const {bytesRead} = await fh.read(into, 0, into.length, pos);
+    return bytesRead;
+  });
+  await transcribe(chunks, 'auto', {
+    onWord: (w) => process.stdout.write(w.text + ' '),
+  });
+} finally {
+  await fh.close();
+}
+```
+
+In a browser, read from a `Blob`:
+`async (into, o) => { const b = new Uint8Array(await file.slice(o, o + into.length).arrayBuffer()); into.set(b); return b.length; }`.
+
+A stream is consumed once, so create a new one per call.
+
 ### Converting other formats with ffmpeg
 
 Convert any audio/video (mp3, webm, mp4, ...) to 16 kHz mono WAV:
@@ -75,9 +106,17 @@ e.g. for offline use or Docker images.
 
 Decodes a 16 kHz mono 16-bit WAV (44-byte header) to float PCM. No resampling.
 
-### `detectLanguage(pcm: Float32Array, signal?: AbortSignal): Promise<Lang>`
+### `decodeAudioStream(read, seconds?): AsyncGenerator<Float32Array>`
 
-Detects the spoken language from the first ~20 s of speech.
+Streams a 16 kHz mono 16-bit WAV (44-byte header) as float chunks (5 s each),
+optionally only the first `seconds`. `read(into, offset)` fills `into` with
+bytes at `offset` and resolves to the count read (fewer at EOF).
+
+### `detectLanguage(pcm: Pcm, signal?: AbortSignal): Promise<Lang>`
+
+Detects the spoken language from the first ~20 s of speech. For a stream, reads
+60 s at a time (doubling) until it holds 20 s of speech or ends; the noise
+floor is then estimated from that prefix only.
 
 - **Returns:** `Lang`; `lang` is the best supported language (falls back to `en`).
 
@@ -86,7 +125,7 @@ Detects the spoken language from the first ~20 s of speech.
 Transcribes PCM, delivering results through callbacks.
 
 - **Parameters:**
-  - `pcm`: 16 kHz mono `Float32Array`
+  - `pcm`: `Pcm` (16 kHz mono `Float32Array` or stream of chunks)
   - `lang`: `'auto'` or a language code (see `languages`)
   - `options`: `TranscribeOptions`
 - **Throws:** `unsupported language: <code>`, or `signal.reason` if aborted
@@ -103,7 +142,12 @@ Supported language codes.
 ### Types
 
 ```ts
-type Lang = {lang: string; top: {l: string; q: number}[]}; // top sorted by q
+type Pcm = Float32Array | AsyncIterable<Float32Array>;
+type Lang = {
+  lang: string;
+  top: {l: string; q: number}[]; // sorted by q
+  speech: number; // seconds of speech analysed (max 20)
+};
 type Word = {text: string; start: number; end?: number};
 type TranscribeOptions = {
   onLanguage?: (l: Lang) => void; // fires when lang is 'auto'

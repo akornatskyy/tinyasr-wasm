@@ -1,6 +1,6 @@
 {
   "name": "tinyasr-wasm",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Tiny speech recognition and language identification for Node.js and browsers.",
   "author": "Andriy Kornatskyy",
   "license": "MIT",

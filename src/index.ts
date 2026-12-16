@@ -18,22 +18,92 @@ interface Runtime {
  * Decode a 16-bit mono WAV with a 44-byte header (see README for ffmpeg) to
  * Float32Array.
  */
-export function decodeAudio(buf: Uint8Array) {
-  const start = buf.byteOffset + 44;
-  const end = buf.byteOffset + buf.length - ((buf.length - 44) % 2);
-  const samples = new Int16Array(buf.buffer.slice(start, end));
-  return new Float32Array(samples).map((v) => v / 32768);
+export const decodeAudio = (buf: Uint8Array) => pcm16(buf.subarray(44));
+
+const pcm16 = (bytes: Uint8Array): Float32Array => {
+  const length = bytes.length & ~1;
+  const samples = new DataView(bytes.buffer, bytes.byteOffset, length);
+  const output = new Float32Array(length / 2);
+  for (let i = 0; i < output.length; i++) {
+    output[i] = samples.getInt16(i * 2, true) / 32768;
+  }
+
+  return output;
+};
+
+/**
+ * Stream a 16-bit mono WAV (44-byte header) as Float32Array chunks via
+ * `read(into, offset)` (fills `into`, returns bytes read; fewer at EOF),
+ * optionally only the first `seconds`. Never holds more than one chunk.
+ */
+export async function* decodeAudioStream(
+  read: (into: Uint8Array, offset: number) => Promise<number>,
+  seconds = Infinity,
+): AsyncGenerator<Float32Array> {
+  const end = 44 + seconds * 32000;
+  const buf = new Uint8Array(CHUNK * 2); // reused; only the Float32 is fresh
+  for (let offset = 44; offset < end; offset += buf.length) {
+    const n = await read(
+      buf.subarray(0, Math.min(buf.length, end - offset)),
+      offset,
+    );
+    if (n < 2) return;
+
+    yield pcm16(buf.subarray(0, n));
+
+    if (n < buf.length) return;
+  }
+}
+
+/** 16 kHz mono float32 PCM: whole buffer or a stream of chunks. */
+export type Pcm = Float32Array | AsyncIterable<Float32Array>;
+
+/**
+ * Detect language of `Pcm`. A Float32Array is analysed whole. A chunk stream
+ * is read 60 s at a time (doubling) until it holds 20 s of speech or ends,
+ * so the noise floor is estimated from that prefix only.
+ */
+export async function detectLanguage(
+  chunks: Pcm,
+  signal?: AbortSignal,
+): Promise<Lang> {
+  if (chunks instanceof Float32Array) return detectPcm(chunks, signal);
+
+  const buf: Float32Array[] = [];
+  const run = () => {
+    const all = new Float32Array(buf.reduce((n, c) => n + c.length, 0));
+    buf.reduce((o, c) => (all.set(c, o), o + c.length), 0);
+    return detectPcm(all, signal);
+  };
+
+  let limit = 60 * 16000;
+  let n = 0;
+  let last: Lang | undefined;
+  let lastN = -1;
+  for await (const c of chunks) {
+    buf.push(c);
+    n += c.length;
+    if (n >= limit) {
+      last = await run();
+      lastN = n;
+
+      if (last.speech >= 20) return last;
+      limit *= 2;
+    }
+  }
+
+  return lastN === n ? last! : run();
 }
 
 /**
- * tinylid (as in the web demo): top language of the first 20 s of speech
- * (30 ms frames 12 dB over the 10th-percentile noise floor, min -55 dBFS,
- * padded by 7 frames (~210 ms) each side).
+ * Top language of the first 20 s of speech (30 ms frames 12 dB over the
+ * 10th-percentile noise floor, min -55 dBFS, padded by 7 frames (~210 ms)
+ * each side).
  * Top language if q >= 0.4 and supported; else the likeliest supported with
  * q >= 0.1; else en.
  * Returns {lang, top: [{l, q}, ...]} (top sorted by probability).
  */
-export async function detectLanguage(
+async function detectPcm(
   pcm: Float32Array,
   signal?: AbortSignal,
 ): Promise<Lang> {
@@ -72,7 +142,9 @@ export async function detectLanguage(
 
   const lid = await gunzip(await fetchAsset('models/tinylid.bin.gz', signal));
   signal?.throwIfAborted();
-  const handle = wasm.tinylid_load(put(lid), lid.length, err, ERR_SIZE);
+  const lidPtr = put(lid);
+  const handle = wasm.tinylid_load(lidPtr, lid.length, err, ERR_SIZE);
+  wasm.tinyasr_dealloc(lidPtr, lid.length);
   if (!handle) {
     throw new Error(str(err)!);
   }
@@ -91,6 +163,8 @@ export async function detectLanguage(
       .map((q, i) => ({l: str(wasm.tinylid_language(handle, i))!, q}))
       .sort((a, b) => b.q - a.q);
   } finally {
+    wasm.tinylid_dealloc(outPtr, count * 4);
+    wasm.tinyasr_dealloc(inPtr, speech.byteLength);
     wasm.tinylid_free(handle);
   }
 
@@ -99,10 +173,15 @@ export async function detectLanguage(
       ? top[0]
       : top.find((t) => modelFor(t.l) && t.q >= 0.1);
 
-  return {lang: best?.l ?? 'en', top};
+  return {lang: best?.l ?? 'en', top, speech: speech.length / 16000};
 }
 
-export type Lang = {lang: string; top: {l: string; q: number}[]};
+export type Lang = {
+  lang: string;
+  top: {l: string; q: number}[];
+  speech: number; // seconds of speech used (max 20)
+};
+
 export type Word = {text: string; start: number; end?: number};
 export type TranscribeOptions = {
   onLanguage?: (l: Lang) => void;
@@ -116,14 +195,35 @@ export type TranscribeOptions = {
  * after detection when `lang` is 'auto'.
  */
 export async function transcribe(
-  pcm: Float32Array,
+  pcm: Pcm,
   lang = 'auto',
-  {onWord, onLanguage, signal}: TranscribeOptions = {},
+  {onLanguage, onWord, signal}: TranscribeOptions = {},
 ) {
   signal?.throwIfAborted();
   let language = lang;
   if (language === 'auto') {
-    const detected = await detectLanguage(pcm, signal);
+    let detected: Lang;
+    if (pcm instanceof Float32Array) {
+      detected = await detectLanguage(pcm, signal);
+    } else {
+      // record what detection consumes, then replay it ahead of the rest
+      const it = pcm[Symbol.asyncIterator]();
+      const seen: Float32Array[] = [];
+      detected = await detectLanguage(
+        (async function* () {
+          for (let r; !(r = await it.next()).done;) {
+            seen.push(r.value);
+            yield r.value;
+          }
+        })(),
+        signal,
+      );
+      pcm = (async function* () {
+        for (let c; (c = seen.shift());) yield c; // release replayed chunks
+        for (let r; !(r = await it.next()).done;) yield r.value;
+      })();
+    }
+
     onLanguage?.(detected);
     language = detected.lang;
   }
@@ -135,8 +235,12 @@ export async function transcribe(
 
   const rt = await init(signal);
   const model = await load(rt, name, signal);
-  signal?.throwIfAborted();
-  run(rt, model, language, pcm, (w) => onWord?.(w), signal);
+  try {
+    signal?.throwIfAborted();
+    await run(rt, model, language, pcm, (w) => onWord?.(w), signal);
+  } finally {
+    rt.wasm.tinyasr_free(model);
+  }
 }
 
 const ERR_SIZE = 512;
@@ -202,14 +306,18 @@ async function load(
   signal?: AbortSignal,
 ): Promise<number> {
   const asr = await gunzip(await fetchAsset(name, signal));
+  const asrPtr = put(asr);
+  const vadPtr = put(vad);
   const model: number = wasm.tinyasr_load(
-    put(asr),
+    asrPtr,
     asr.length,
-    put(vad),
+    vadPtr,
     vad.length,
     err,
     ERR_SIZE,
   );
+  wasm.tinyasr_dealloc(asrPtr, asr.length);
+  wasm.tinyasr_dealloc(vadPtr, vad.length);
   if (!model) {
     throw new Error(str(err)!);
   }
@@ -217,14 +325,14 @@ async function load(
   return model;
 }
 
-function run(
+async function run(
   {wasm, str, cstr, err}: Runtime,
   model: number,
   lang: string,
-  pcm: Float32Array,
+  pcm: Pcm,
   emit: (w: Word) => void,
   signal?: AbortSignal,
-): void {
+): Promise<void> {
   const file = wasm.tinyasr_file_new(model, cstr(lang), 1, err, ERR_SIZE);
   if (!file) {
     throw new Error(str(err)!);
@@ -240,9 +348,8 @@ function run(
   };
 
   try {
-    for (let offset = 0; offset < pcm.length; offset += CHUNK) {
+    for await (const chunk of pcm instanceof Float32Array ? slices(pcm) : pcm) {
       signal?.throwIfAborted();
-      const chunk = pcm.subarray(offset, offset + CHUNK);
       // alloc may grow memory (detaching old buffers): create the view after it
       const ptr = wasm.tinyasr_alloc(chunk.length * 4);
       new Float32Array(wasm.memory.buffer, ptr, chunk.length).set(chunk);
@@ -255,5 +362,11 @@ function run(
     drain();
   } finally {
     wasm.tinyasr_file_free(file);
+  }
+}
+
+function* slices(pcm: Float32Array) {
+  for (let o = 0; o < pcm.length; o += CHUNK) {
+    yield pcm.subarray(o, o + CHUNK);
   }
 }
